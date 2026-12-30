@@ -1,4 +1,4 @@
-# emlview
+# emlView
 
 A small viewer for folders of `.eml` files and Maildir folders. No import, no
 account setup, no database of its own. Read-only unless you ask to edit.
