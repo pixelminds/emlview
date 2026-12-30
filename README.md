@@ -89,3 +89,7 @@ In Gmail: `rfc822msgid:abc123@example.org`
 - Attachments open as temporary copies; scripts, HTML and similar can only be
   saved.
 - Large folders are slow to load.
+
+## License
+
+GPL-3.0-or-later. See [LICENSE](LICENSE).
