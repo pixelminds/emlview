@@ -31,7 +31,7 @@ from email.utils import parsedate_to_datetime
 from pathlib import Path
 
 from PyQt6.QtCore import QDir, Qt, QUrl
-from PyQt6.QtGui import (QAction, QDesktopServices, QFileSystemModel, QKeySequence,
+from PyQt6.QtGui import (QAction, QDesktopServices, QFileSystemModel, QIcon, QKeySequence,
                          QShortcut)
 from PyQt6.QtWebEngineCore import (QWebEnginePage, QWebEngineProfile,
                                    QWebEngineSettings, QWebEngineUrlRequestInterceptor)
@@ -484,6 +484,8 @@ class Viewer(QMainWindow):
 
 def main():
     app = QApplication(sys.argv)
+    app.setWindowIcon(QIcon(str(Path(__file__).resolve().with_name("emlview.svg"))))
+    app.setDesktopFileName("emlview")
     args = app.arguments()[1:]
     edit = "--edit" in args
     args = [a for a in args if a != "--edit"]
