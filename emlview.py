@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """emlview: a read-only viewer for folders of .eml files (and Maildir cur/new).
+Typing filters the list; Enter searches the whole notmuch index.
 
 Usage: emlview.py [folder-or-message]
-Debian: apt install python3-pyqt6 python3-pyqt6.qtwebengine
+Debian: apt install python3-pyqt6 python3-pyqt6.qtwebengine notmuch
 """
 import base64
 import html
+import json
 import os
 import re
+import subprocess
 import sys
 import tempfile
 from email import policy
@@ -58,6 +61,15 @@ def sort_date(msg):
         return parsedate_to_datetime(header(msg, "date")).astimezone().strftime("%Y-%m-%d %H:%M")
     except Exception:
         return ""
+
+
+def notmuch_search(query, limit=500):
+    """One file per matching message, newest first. Only reads the index."""
+    out = subprocess.run(
+        ["notmuch", "search", "--format=json", "--output=files", "--duplicate=1",
+         "--sort=newest-first", f"--limit={limit}", "--", query],
+        capture_output=True, check=True, timeout=60)
+    return [Path(name) for name in json.loads(out.stdout)]
 
 
 def is_message(path):
@@ -147,8 +159,9 @@ class Viewer(QMainWindow):
         self.folders.selectionModel().currentChanged.connect(
             lambda index, _: self.load_folder(Path(self.fs.filePath(index))))
 
-        self.filter = QLineEdit(placeholderText="Filter by date, sender or subject")
+        self.filter = QLineEdit(placeholderText="Type to filter, press Enter to search with notmuch")
         self.filter.textChanged.connect(self.apply_filter)
+        self.filter.returnPressed.connect(self.search)
         self.messages = QTreeWidget()
         self.messages.setHeaderLabels(["Date", "From", "Subject"])
         self.messages.setRootIsDecorated(False)
@@ -184,13 +197,34 @@ class Viewer(QMainWindow):
         self.load_folder(start)
 
     def load_folder(self, folder):
-        self.messages.clear()
-        self.messages.setSortingEnabled(False)
+        self.filter.clear()
         try:
             paths = [p for p in folder.iterdir() if is_message(p)]
         except OSError as err:
             self.statusBar().showMessage(str(err))
             return
+        self.list_messages(paths)
+        self.statusBar().showMessage(f"{len(paths)} messages in {folder}")
+
+    def search(self):
+        query = self.filter.text().strip()
+        if not query:
+            return
+        try:
+            paths = notmuch_search(query)
+        except subprocess.CalledProcessError as err:
+            self.statusBar().showMessage(err.stderr.decode(errors="replace").strip())
+            return
+        except (OSError, subprocess.TimeoutExpired, ValueError) as err:
+            self.statusBar().showMessage(f"notmuch search failed: {err}")
+            return
+        self.filter.clear()  # the query is not a text filter for the results
+        self.list_messages(paths)
+        self.statusBar().showMessage(f"{len(paths)} results (max 500) for: {query}")
+
+    def list_messages(self, paths):
+        self.messages.clear()
+        self.messages.setSortingEnabled(False)
         for path in paths:
             try:
                 msg = read_headers(path)
@@ -204,8 +238,6 @@ class Viewer(QMainWindow):
         self.messages.sortByColumn(0, Qt.SortOrder.DescendingOrder)
         self.messages.setColumnWidth(0, 130)
         self.messages.setColumnWidth(1, 250)
-        self.apply_filter(self.filter.text())
-        self.statusBar().showMessage(f"{len(paths)} messages in {folder}")
 
     def apply_filter(self, text):
         needle = text.casefold()
