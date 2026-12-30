@@ -4,12 +4,16 @@ Typing filters the list; Enter searches the whole notmuch index.
 
 Usage: emlview.py [--edit] [folder-or-message]
 
+Ctrl+E (or right-click) exports copies of the selected messages; Ctrl+Shift+C
+copies their file paths. Both work without --edit.
+
 Read-only unless started with --edit. Editing works only inside the starting
 folder: Del moves the selected messages to "<folder>-trash" next to it,
 Ctrl+M moves them to another folder, Ctrl+Z undoes. Nothing is ever erased.
 Debian: apt install python3-pyqt6 python3-pyqt6.qtwebengine notmuch
 """
 import base64
+import hashlib
 import html
 import json
 import os
@@ -23,7 +27,8 @@ from email.utils import parsedate_to_datetime
 from pathlib import Path
 
 from PyQt6.QtCore import QDir, Qt, QUrl
-from PyQt6.QtGui import QDesktopServices, QFileSystemModel, QKeySequence, QShortcut
+from PyQt6.QtGui import (QAction, QDesktopServices, QFileSystemModel, QKeySequence,
+                         QShortcut)
 from PyQt6.QtWebEngineCore import (QWebEnginePage, QWebEngineProfile,
                                    QWebEngineSettings, QWebEngineUrlRequestInterceptor)
 from PyQt6.QtWebEngineWidgets import QWebEngineView
@@ -90,6 +95,39 @@ def move_file(source, folder):
         raise FileExistsError(f"{target} already exists")
     os.rename(source, target)
     return target
+
+
+def export_messages(paths, folder):
+    """Copy messages byte for byte as .eml files, plus a list with SHA-256 sums.
+
+    Returns the list file. Existing files are never overwritten."""
+    rows = []
+    for source in paths:
+        data = source.read_bytes()
+        msg = read_headers(source)
+        stamp = sort_date(msg)[:10] or "undated"
+        subject = re.sub(r"[^\w .-]+", " ", header(msg, "subject"))
+        stem = f"{stamp} {' '.join(subject.split())[:60] or 'no subject'}"
+        number = 1
+        while True:
+            target = folder / (f"{stem}.eml" if number == 1 else f"{stem} ({number}).eml")
+            try:
+                with open(target, "xb") as out:  # fails if the name is taken
+                    out.write(data)
+                break
+            except FileExistsError:
+                number += 1
+        os.utime(target, ns=(source.stat().st_atime_ns, source.stat().st_mtime_ns))
+        rows.append(f"{hashlib.sha256(data).hexdigest()}  {target.name}\n# original: {source}\n")
+    number = 1
+    while True:
+        listing = folder / ("SHA256SUMS.txt" if number == 1 else f"SHA256SUMS ({number}).txt")
+        try:
+            with open(listing, "x", encoding="utf-8", errors="surrogateescape") as out:
+                out.writelines(rows)
+            return listing
+        except FileExistsError:
+            number += 1
 
 
 def is_message(path):
@@ -191,11 +229,19 @@ class Viewer(QMainWindow):
         self.messages.setSortingEnabled(True)
         self.messages.currentItemChanged.connect(self.show_item)
         self.messages.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        menu = [("Export copies...", "Ctrl+E", self.export_selected),
+                ("Copy file path", "Ctrl+Shift+C", self.copy_paths)]
         if edit:
-            for keys, action in (("Del", self.delete_selected), ("Ctrl+M", self.move_selected)):
-                QShortcut(QKeySequence(keys), self.messages, action,
-                          context=Qt.ShortcutContext.WidgetShortcut)
+            menu += [("Move to folder...", "Ctrl+M", self.move_selected),
+                     ("Move to trash", "Del", self.delete_selected)]
             QShortcut(QKeySequence("Ctrl+Z"), self, self.undo)
+        for label, keys, function in menu:
+            action = QAction(label, self.messages)
+            action.setShortcut(QKeySequence(keys))
+            action.setShortcutContext(Qt.ShortcutContext.WidgetShortcut)
+            action.triggered.connect(lambda _, f=function: f())
+            self.messages.addAction(action)
+        self.messages.setContextMenuPolicy(Qt.ContextMenuPolicy.ActionsContextMenu)
 
         self.profile = QWebEngineProfile(self)  # off the record
         self.guard = Offline(self.tmp.name)
@@ -273,6 +319,34 @@ class Viewer(QMainWindow):
         """Selected rows that are visible (never touch filtered-out messages)."""
         return [i for i in self.messages.selectedItems() if not i.isHidden()]
 
+    def selected_paths(self):
+        return [Path(i.data(0, Qt.ItemDataRole.UserRole)) for i in self.selected()]
+
+    def copy_paths(self):
+        paths = self.selected_paths()
+        if paths:
+            QApplication.clipboard().setText("\n".join(map(str, paths)))
+            self.statusBar().showMessage(f"Copied {len(paths)} path(s): {paths[0]}")
+
+    def export_selected(self):
+        paths = self.selected_paths()
+        if not paths:
+            return
+        chosen = QFileDialog.getExistingDirectory(self, "Export to folder", str(Path.home()),
+                                                  QFileDialog.Option.DontUseNativeDialog)
+        if not chosen:
+            return
+        chosen = Path(chosen).resolve()
+        if chosen.is_relative_to(self.root):
+            QMessageBox.warning(self, "Not exported", f"Pick a folder outside {self.root}")
+            return
+        try:
+            listing = export_messages(paths, chosen)
+        except OSError as err:
+            QMessageBox.warning(self, "Export incomplete", str(err))
+            return
+        self.statusBar().showMessage(f"{len(paths)} exported to {chosen}, sums in {listing.name}")
+
     def move_items(self, items, destination):
         """destination is a folder, or None for the trash."""
         done, problems = [], []
@@ -344,6 +418,7 @@ class Viewer(QMainWindow):
 
     def show_item(self, item, _previous=None):
         if item:
+            self.statusBar().showMessage(item.data(0, Qt.ItemDataRole.UserRole))
             self.show_message(Path(item.data(0, Qt.ItemDataRole.UserRole)))
 
     def show_message(self, path):
