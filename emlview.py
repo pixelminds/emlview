@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
-"""emlview: a read-only viewer for folders of .eml files (and Maildir cur/new).
+"""emlview: a viewer for folders of .eml files (and Maildir cur/new).
 Typing filters the list; Enter searches the whole notmuch index.
 
-Usage: emlview.py [folder-or-message]
+Usage: emlview.py [--edit] [folder-or-message]
+
+Read-only unless started with --edit. Editing works only inside the starting
+folder: Del moves the selected messages to "<folder>-trash" next to it,
+Ctrl+M moves them to another folder, Ctrl+Z undoes. Nothing is ever erased.
 Debian: apt install python3-pyqt6 python3-pyqt6.qtwebengine notmuch
 """
 import base64
@@ -19,11 +23,11 @@ from email.utils import parsedate_to_datetime
 from pathlib import Path
 
 from PyQt6.QtCore import QDir, Qt, QUrl
-from PyQt6.QtGui import QDesktopServices, QFileSystemModel
+from PyQt6.QtGui import QDesktopServices, QFileSystemModel, QKeySequence, QShortcut
 from PyQt6.QtWebEngineCore import (QWebEnginePage, QWebEngineProfile,
                                    QWebEngineSettings, QWebEngineUrlRequestInterceptor)
 from PyQt6.QtWebEngineWidgets import QWebEngineView
-from PyQt6.QtWidgets import (QApplication, QFileDialog, QHBoxLayout, QLineEdit,
+from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QFileDialog, QHBoxLayout, QLineEdit,
                              QMainWindow, QMessageBox, QPushButton, QSplitter,
                              QTreeView, QTreeWidget, QTreeWidgetItem, QVBoxLayout,
                              QWidget)
@@ -70,6 +74,22 @@ def notmuch_search(query, limit=500):
          "--sort=newest-first", f"--limit={limit}", "--", query],
         capture_output=True, check=True, timeout=60)
     return [Path(name) for name in json.loads(out.stdout)]
+
+
+def move_file(source, folder):
+    """Move one message into folder without ever overwriting. Returns the new path."""
+    if (folder / "cur").is_dir():  # a Maildir folder: messages live in cur/
+        folder = folder / "cur"
+    name = source.name
+    if folder.name == "cur" and source.parent.name == "new" and ":" not in name:
+        name += ":2,"
+    target = folder / name
+    if target == source:
+        return source
+    if target.exists():
+        raise FileExistsError(f"{target} already exists")
+    os.rename(source, target)
+    return target
 
 
 def is_message(path):
@@ -138,9 +158,12 @@ class MailPage(QWebEnginePage):
 
 
 class Viewer(QMainWindow):
-    def __init__(self, start):
+    def __init__(self, start, edit=False):
         super().__init__()
-        self.setWindowTitle("emlview (read-only)")
+        self.root = start.resolve()
+        self.trash = self.root.parent / (self.root.name + "-trash")
+        self.undo_stack = []
+        self.setWindowTitle(f"emlview (EDITING {self.root})" if edit else "emlview (read-only)")
         self.resize(1200, 800)
         self.tmp = tempfile.TemporaryDirectory(prefix="emlview-")
         self.page_file = Path(self.tmp.name, "message.html")
@@ -167,6 +190,12 @@ class Viewer(QMainWindow):
         self.messages.setRootIsDecorated(False)
         self.messages.setSortingEnabled(True)
         self.messages.currentItemChanged.connect(self.show_item)
+        self.messages.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        if edit:
+            for keys, action in (("Del", self.delete_selected), ("Ctrl+M", self.move_selected)):
+                QShortcut(QKeySequence(keys), self.messages, action,
+                          context=Qt.ShortcutContext.WidgetShortcut)
+            QShortcut(QKeySequence("Ctrl+Z"), self, self.undo)
 
         self.profile = QWebEngineProfile(self)  # off the record
         self.guard = Offline(self.tmp.name)
@@ -199,7 +228,8 @@ class Viewer(QMainWindow):
     def load_folder(self, folder):
         self.filter.clear()
         try:
-            paths = [p for p in folder.iterdir() if is_message(p)]
+            places = [folder] + [folder / d for d in ("cur", "new") if (folder / d).is_dir()]
+            paths = [p for place in places for p in place.iterdir() if is_message(p)]
         except OSError as err:
             self.statusBar().showMessage(str(err))
             return
@@ -238,6 +268,72 @@ class Viewer(QMainWindow):
         self.messages.sortByColumn(0, Qt.SortOrder.DescendingOrder)
         self.messages.setColumnWidth(0, 130)
         self.messages.setColumnWidth(1, 250)
+
+    def selected(self):
+        """Selected rows that are visible (never touch filtered-out messages)."""
+        return [i for i in self.messages.selectedItems() if not i.isHidden()]
+
+    def move_items(self, items, destination):
+        """destination is a folder, or None for the trash."""
+        done, problems = [], []
+        for item in items:
+            source = Path(item.data(0, Qt.ItemDataRole.UserRole))
+            try:
+                real = source.resolve()
+                if not real.is_relative_to(self.root):
+                    raise PermissionError(f"outside {self.root}, not touched")
+                folder = destination
+                if folder is None:
+                    folder = self.trash / real.parent.relative_to(self.root)
+                    folder.mkdir(parents=True, exist_ok=True)
+                target = move_file(source, folder)
+            except OSError as err:
+                problems.append(f"{source.name}: {err}")
+                continue
+            if target != source:
+                done.append((target, source))
+                self.messages.takeTopLevelItem(self.messages.indexOfTopLevelItem(item))
+        if done:
+            self.undo_stack.append(done)
+        where = "trash" if destination is None else str(destination)
+        self.statusBar().showMessage(f"{len(done)} moved to {where}. Ctrl+Z undoes.")
+        if problems:
+            QMessageBox.warning(self, "Not moved", "\n".join(problems[:15]))
+
+    def delete_selected(self):
+        self.move_items(self.selected(), None)
+
+    def move_selected(self):
+        items = self.selected()
+        if not items:
+            return
+        chosen = QFileDialog.getExistingDirectory(self, "Move to folder", str(self.root),
+                                                  QFileDialog.Option.DontUseNativeDialog)
+        if not chosen:
+            return
+        chosen = Path(chosen).resolve()
+        if not chosen.is_relative_to(self.root):
+            QMessageBox.warning(self, "Not moved", f"Pick a folder inside {self.root}")
+            return
+        self.move_items(items, chosen)
+
+    def undo(self):
+        if not self.undo_stack:
+            return
+        restored, problems = 0, []
+        for now, before in self.undo_stack.pop():
+            try:
+                if before.exists():
+                    raise FileExistsError(f"{before} already exists")
+                os.rename(now, before)
+                restored += 1
+            except OSError as err:
+                problems.append(str(err))
+        current = self.fs.filePath(self.folders.currentIndex())
+        self.load_folder(Path(current) if current else self.root)
+        self.statusBar().showMessage(f"{restored} restored")
+        if problems:
+            QMessageBox.warning(self, "Not restored", "\n".join(problems[:15]))
 
     def apply_filter(self, text):
         needle = text.casefold()
@@ -308,8 +404,11 @@ class Viewer(QMainWindow):
 
 def main():
     app = QApplication(sys.argv)
-    start = Path(sys.argv[1] if len(sys.argv) > 1 else ".").expanduser().resolve()
-    viewer = Viewer(start if start.is_dir() else start.parent)
+    args = app.arguments()[1:]
+    edit = "--edit" in args
+    args = [a for a in args if a != "--edit"]
+    start = Path(args[0] if args else ".").expanduser().resolve()
+    viewer = Viewer(start if start.is_dir() else start.parent, edit)
     viewer.show()
     if start.is_file():
         viewer.show_message(start)
