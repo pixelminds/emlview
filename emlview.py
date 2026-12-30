@@ -118,7 +118,8 @@ def export_messages(paths, folder):
             except FileExistsError:
                 number += 1
         os.utime(target, ns=(source.stat().st_atime_ns, source.stat().st_mtime_ns))
-        rows.append(f"{hashlib.sha256(data).hexdigest()}  {target.name}\n# original: {source}\n")
+        rows.append(f"{hashlib.sha256(data).hexdigest()}  {target.name}\n# original: {source}\n"
+                    f"# Message-ID: {' '.join(header(msg, 'message-id').split()) or '(none)'}\n")
     number = 1
     while True:
         listing = folder / ("SHA256SUMS.txt" if number == 1 else f"SHA256SUMS ({number}).txt")
@@ -161,7 +162,7 @@ def render(msg):
 
     rows = "".join(
         f"<div><b>{name}:</b> {html.escape(header(msg, name))}</div>"
-        for name in ("From", "To", "Cc", "Date", "Subject") if header(msg, name))
+        for name in ("From", "To", "Cc", "Date", "Subject", "Message-ID") if header(msg, name))
     csp = ("default-src 'none'; img-src data:; style-src 'unsafe-inline'; "
            "form-action 'none'")
     content = re.sub(r"<meta[^>]+http-equiv\s*=\s*['\"]?refresh[^>]*>", "", content, flags=re.I)
