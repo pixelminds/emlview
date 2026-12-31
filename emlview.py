@@ -17,6 +17,7 @@ Ctrl+M moves them to another folder, Ctrl+Z undoes. Nothing is ever erased.
 Debian: apt install python3-pyqt6 python3-pyqt6.qtwebengine notmuch
 """
 import base64
+import binascii
 import hashlib
 import html
 import json
@@ -30,15 +31,16 @@ from email.parser import BytesParser
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 
-from PyQt6.QtCore import QDir, QSortFilterProxyModel, Qt, QUrl
-from PyQt6.QtGui import (QAction, QDesktopServices, QFileSystemModel, QIcon, QKeySequence,
+from PyQt6.QtCore import Qt, QUrl
+from PyQt6.QtGui import (QAction, QDesktopServices, QIcon, QKeySequence,
                          QShortcut)
 from PyQt6.QtWebEngineCore import (QWebEnginePage, QWebEngineProfile,
                                    QWebEngineSettings, QWebEngineUrlRequestInterceptor)
 from PyQt6.QtWebEngineWidgets import QWebEngineView
-from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QFileDialog, QHBoxLayout, QLineEdit,
+from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QDialog, QDialogButtonBox,
+                             QFileDialog, QHBoxLayout, QLineEdit,
                              QMainWindow, QMessageBox, QPushButton, QSplitter,
-                             QTreeView, QTreeWidget, QTreeWidgetItem, QVBoxLayout,
+                             QTreeWidget, QTreeWidgetItem, QVBoxLayout,
                              QWidget)
 
 # Attachments of these types are never launched, only saved.
@@ -205,27 +207,85 @@ def is_maildir_part(path):
     return path.name in ("cur", "new", "tmp") and (path.parent / "cur").is_dir()
 
 
-class HideMaildirParts(QSortFilterProxyModel):
-    """Folder tree without cur/new/tmp. They stay untouched on disk."""
-    def __init__(self, source, root):
-        super().__init__()
-        self.root = root  # it and its parents must never be filtered out
-        self.setSourceModel(source)
-
-    def filterAcceptsRow(self, row, parent):
-        path = Path(self.sourceModel().filePath(self.sourceModel().index(row, 0, parent)))
-        return self.root.is_relative_to(path) or not is_maildir_part(path)
-
-    def hasChildren(self, parent):
-        """No expand arrow on a folder that only holds cur/new/tmp."""
-        path = self.sourceModel().filePath(self.mapToSource(parent))
-        if not path:
-            return True
+def folder_name(name):
+    """Decode IMAP's modified UTF-7 (how Dovecot stores accented folder names)."""
+    def decode(match):
+        if not match[1]:
+            return "&"
         try:
-            with os.scandir(path) as entries:
-                return any(e.is_dir() and not is_maildir_part(Path(e.path)) for e in entries)
-        except OSError:
-            return False
+            data = match[1].replace(",", "/")
+            return base64.b64decode(data + "=" * (-len(data) % 4)).decode("utf-16-be")
+        except (binascii.Error, UnicodeDecodeError):
+            return match[0]
+    return re.sub(r"&([A-Za-z0-9+,]*)-", decode, name)
+
+
+def subfolders(path):
+    """Directories directly inside path, without cur/new/tmp."""
+    try:
+        with os.scandir(path) as entries:
+            found = [Path(e.path) for e in entries if e.is_dir(follow_symlinks=False)]
+    except OSError:
+        return []
+    return [p for p in found if not is_maildir_part(p)]
+
+
+class FolderTree(QTreeWidget):
+    """Folders under root. Maildir++ names such as .A.B are shown nested (A > B)."""
+    PATH = Qt.ItemDataRole.UserRole
+    LOADED = Qt.ItemDataRole.UserRole + 1
+
+    def __init__(self, root):
+        super().__init__()
+        self.root = root
+        self.setHeaderHidden(True)
+        self.itemExpanded.connect(self.populate)
+        self.reload()
+
+    def reload(self):
+        self.clear()
+        top = self.make_item(self.root.name or str(self.root), self.root)
+        self.addTopLevelItem(top)
+        self.populate(top)
+        top.setExpanded(True)
+
+    def make_item(self, label, path):
+        item = QTreeWidgetItem([label])
+        item.setData(0, self.PATH, str(path) if path else None)
+        if path and subfolders(path):
+            item.setChildIndicatorPolicy(QTreeWidgetItem.ChildIndicatorPolicy.ShowIndicator)
+        return item
+
+    def populate(self, item):
+        """Read one directory, the first time its item is opened."""
+        path = item.data(0, self.PATH)
+        if not path or item.data(0, self.LOADED):
+            return
+        item.setData(0, self.LOADED, True)
+        nodes = {(): item}
+        entries = []
+        for child in subfolders(path):
+            if child.name.startswith(".") and (child / "cur").is_dir():
+                parts = tuple(p for p in child.name.split(".") if p)
+                if parts:
+                    entries.append((tuple(map(folder_name, parts)), child))
+                    continue
+            entries.append(((child.name,), child))
+        for parts, child in sorted(entries, key=lambda e: [p.casefold() for p in e[0]]):
+            for depth in range(1, len(parts) + 1):
+                key = parts[:depth]
+                if key not in nodes:
+                    real = child if depth == len(parts) else None
+                    nodes[key] = self.make_item(parts[depth - 1], real)
+                    nodes[key[:-1]].addChild(nodes[key])
+            node = nodes[parts]
+            if not node.data(0, self.PATH):  # was only a level in a longer name
+                node.setData(0, self.PATH, str(child))
+
+    def current_path(self):
+        item = self.currentItem()
+        path = item.data(0, self.PATH) if item else None
+        return Path(path) if path else None
 
 
 class Viewer(QMainWindow):
@@ -240,19 +300,9 @@ class Viewer(QMainWindow):
         self.page_file = Path(self.tmp.name, "message.html")
         self.attachments = []
 
-        self.fs = QFileSystemModel()
-        self.fs.setReadOnly(True)
-        self.fs.setFilter(QDir.Filter.AllDirs | QDir.Filter.NoDotAndDotDot | QDir.Filter.Hidden)
-        self.fs.setRootPath(str(self.root))
-        self.folders = QTreeView()
-        self.tree_model = HideMaildirParts(self.fs, self.root)
-        self.folders.setModel(self.tree_model)
-        self.folders.setRootIndex(self.tree_model.mapFromSource(self.fs.index(str(self.root))))
-        for column in (1, 2, 3):
-            self.folders.hideColumn(column)
-        self.folders.setHeaderHidden(True)
-        self.folders.selectionModel().currentChanged.connect(
-            lambda index, _: self.load_folder(self.folder_path(index)))
+        self.folders = FolderTree(self.root)
+        self.folders.currentItemChanged.connect(lambda *_: self.open_current_folder())
+        QShortcut(QKeySequence("F5"), self, self.folders.reload)
 
         self.filter = QLineEdit(placeholderText="Type to filter, press Enter to search with notmuch")
         self.filter.textChanged.connect(self.apply_filter)
@@ -305,8 +355,10 @@ class Viewer(QMainWindow):
         self.setCentralWidget(main)
         self.load_folder(start)
 
-    def folder_path(self, index):
-        return Path(self.fs.filePath(self.tree_model.mapToSource(index)) or self.root)
+    def open_current_folder(self):
+        path = self.folders.current_path()
+        if path:
+            self.load_folder(path)
 
     def load_folder(self, folder):
         self.filter.clear()
@@ -414,17 +466,29 @@ class Viewer(QMainWindow):
     def delete_selected(self):
         self.move_items(self.selected(), None)
 
+    def ask_folder(self):
+        """Pick a destination from the same tree as the main window."""
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Move to folder")
+        dialog.resize(350, 500)
+        tree = FolderTree(self.root)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
+                                   | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(tree)
+        layout.addWidget(buttons)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return None
+        return tree.current_path()
+
     def move_selected(self):
         items = self.selected()
         if not items:
             return
-        chosen = QFileDialog.getExistingDirectory(self, "Move to folder", str(self.root),
-                                                  QFileDialog.Option.DontUseNativeDialog)
+        chosen = self.ask_folder()
         if not chosen:
-            return
-        chosen = Path(chosen).resolve()
-        if not chosen.is_relative_to(self.root):
-            QMessageBox.warning(self, "Not moved", f"Pick a folder inside {self.root}")
             return
         self.move_items(items, chosen)
 
@@ -440,7 +504,7 @@ class Viewer(QMainWindow):
                 restored += 1
             except OSError as err:
                 problems.append(str(err))
-        self.load_folder(self.folder_path(self.folders.currentIndex()))
+        self.load_folder(self.folders.current_path() or self.root)
         self.statusBar().showMessage(f"{restored} restored")
         if problems:
             QMessageBox.warning(self, "Not restored", "\n".join(problems[:15]))
