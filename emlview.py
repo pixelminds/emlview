@@ -30,7 +30,7 @@ from email.parser import BytesParser
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 
-from PyQt6.QtCore import QDir, Qt, QUrl
+from PyQt6.QtCore import QDir, QSortFilterProxyModel, Qt, QUrl
 from PyQt6.QtGui import (QAction, QDesktopServices, QFileSystemModel, QIcon, QKeySequence,
                          QShortcut)
 from PyQt6.QtWebEngineCore import (QWebEnginePage, QWebEngineProfile,
@@ -200,6 +200,34 @@ class MailPage(QWebEnginePage):
         return url.isLocalFile()
 
 
+def is_maildir_part(path):
+    """True for the cur, new and tmp directories inside a Maildir folder."""
+    return path.name in ("cur", "new", "tmp") and (path.parent / "cur").is_dir()
+
+
+class HideMaildirParts(QSortFilterProxyModel):
+    """Folder tree without cur/new/tmp. They stay untouched on disk."""
+    def __init__(self, source, root):
+        super().__init__()
+        self.root = root  # it and its parents must never be filtered out
+        self.setSourceModel(source)
+
+    def filterAcceptsRow(self, row, parent):
+        path = Path(self.sourceModel().filePath(self.sourceModel().index(row, 0, parent)))
+        return self.root.is_relative_to(path) or not is_maildir_part(path)
+
+    def hasChildren(self, parent):
+        """No expand arrow on a folder that only holds cur/new/tmp."""
+        path = self.sourceModel().filePath(self.mapToSource(parent))
+        if not path:
+            return True
+        try:
+            with os.scandir(path) as entries:
+                return any(e.is_dir() and not is_maildir_part(Path(e.path)) for e in entries)
+        except OSError:
+            return False
+
+
 class Viewer(QMainWindow):
     def __init__(self, start, edit=False):
         super().__init__()
@@ -215,15 +243,16 @@ class Viewer(QMainWindow):
         self.fs = QFileSystemModel()
         self.fs.setReadOnly(True)
         self.fs.setFilter(QDir.Filter.AllDirs | QDir.Filter.NoDotAndDotDot | QDir.Filter.Hidden)
-        self.fs.setRootPath(str(start))
+        self.fs.setRootPath(str(self.root))
         self.folders = QTreeView()
-        self.folders.setModel(self.fs)
-        self.folders.setRootIndex(self.fs.index(str(start)))
+        self.tree_model = HideMaildirParts(self.fs, self.root)
+        self.folders.setModel(self.tree_model)
+        self.folders.setRootIndex(self.tree_model.mapFromSource(self.fs.index(str(self.root))))
         for column in (1, 2, 3):
             self.folders.hideColumn(column)
         self.folders.setHeaderHidden(True)
         self.folders.selectionModel().currentChanged.connect(
-            lambda index, _: self.load_folder(Path(self.fs.filePath(index))))
+            lambda index, _: self.load_folder(self.folder_path(index)))
 
         self.filter = QLineEdit(placeholderText="Type to filter, press Enter to search with notmuch")
         self.filter.textChanged.connect(self.apply_filter)
@@ -275,6 +304,9 @@ class Viewer(QMainWindow):
         main.setSizes([250, 950])
         self.setCentralWidget(main)
         self.load_folder(start)
+
+    def folder_path(self, index):
+        return Path(self.fs.filePath(self.tree_model.mapToSource(index)) or self.root)
 
     def load_folder(self, folder):
         self.filter.clear()
@@ -408,8 +440,7 @@ class Viewer(QMainWindow):
                 restored += 1
             except OSError as err:
                 problems.append(str(err))
-        current = self.fs.filePath(self.folders.currentIndex())
-        self.load_folder(Path(current) if current else self.root)
+        self.load_folder(self.folder_path(self.folders.currentIndex()))
         self.statusBar().showMessage(f"{restored} restored")
         if problems:
             QMessageBox.warning(self, "Not restored", "\n".join(problems[:15]))
