@@ -30,6 +30,7 @@ Keys other than Enter and Ctrl+Z act on the message list, so click it first.
 | type in the search box | filter the current list | no |
 | Enter in the search box | search with notmuch | no |
 | Shift+click, Ctrl+click | select several messages | no |
+| F5 | reload the folder tree | no |
 | Ctrl+E | export copies | no |
 | Ctrl+Shift+C | copy file paths | no |
 | Ctrl+M | move to another folder | yes |
@@ -92,4 +93,4 @@ In Gmail: `rfc822msgid:abc123@example.org`
 
 ## License
 
-GPL-3.0-or-later. See [LICENSE](LICENSE).
+GPL-3.0-or-later. See [LICENSE](LICENSE.md).
