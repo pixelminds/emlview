@@ -23,13 +23,15 @@ python3 emlview.py --edit /path/to/copy   # allow moving and deleting
 
 ## Keys
 
-Keys other than Enter and Ctrl+Z act on the message list, so click it first.
+Message keys act on the message list and folder keys on the tree, so click there first.
 
 | Key | Action | Needs `--edit` |
 |---|---|---|
 | type in the search box | filter the current list | no |
 | Enter in the search box | search with notmuch | no |
 | Shift+click, Ctrl+click | select several messages | no |
+| Ctrl+N (folder tree) | new folder inside the selected one | yes |
+| F2 (folder tree) | rename folder | yes |
 | F5 | reload the folder tree | no |
 | Ctrl+E | export copies | no |
 | Ctrl+Shift+C | copy file paths | no |
@@ -41,7 +43,9 @@ Export, path, move and delete are also in the right-click menu.
 
 ## Editing
 
-- Only files inside the starting folder can be moved.
+- Only files and folders inside the starting folder can be changed.
+- Renaming a folder also renames its Maildir++ subfolders. Ctrl+Z undoes it.
+- There is no folder deletion.
 - Del moves messages to `<folder>-trash`, next to the starting folder.
   Nothing is erased.
 - A move never replaces an existing file.
