@@ -41,10 +41,24 @@ Message keys act on the message list and folder keys on the tree, so click there
 
 Export, path, move and delete are also in the right-click menu.
 
+## Vim keys
+
+| Key | Action |
+|---|---|
+| j, k | down, up (scrolls in the message pane) |
+| h, l | previous or next pane: folders, list, message. In the tree, close or open |
+| gg, G | first, last |
+| J, K | extend the selection |
+| / | type a filter or search; Esc returns to the list |
+| dd | move selected to trash (needs `--edit`) |
+| u | undo (needs `--edit`) |
+
 ## Editing
 
 - Only files and folders inside the starting folder can be changed.
 - Renaming a folder also renames its Maildir++ subfolders. Ctrl+Z undoes it.
+- A new folder inside a Maildir is a Maildir++ dot folder. File managers hide
+  these; Ctrl+H shows them in Dolphin.
 - There is no folder deletion.
 - Del moves messages to `<folder>-trash`, next to the starting folder.
   Nothing is erased.
