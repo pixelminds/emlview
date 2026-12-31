@@ -13,7 +13,8 @@ copies their file paths. Both work without --edit.
 
 Read-only unless started with --edit. Editing works only inside the starting
 folder: Del moves the selected messages to "<folder>-trash" next to it,
-Ctrl+M moves them to another folder, Ctrl+Z undoes. Nothing is ever erased.
+Ctrl+M moves them to another folder, Ctrl+Z undoes. In the folder tree,
+Ctrl+N creates a folder and F2 renames one. Nothing is ever erased.
 Debian: apt install python3-pyqt6 python3-pyqt6.qtwebengine notmuch
 """
 import base64
@@ -38,7 +39,7 @@ from PyQt6.QtWebEngineCore import (QWebEnginePage, QWebEngineProfile,
                                    QWebEngineSettings, QWebEngineUrlRequestInterceptor)
 from PyQt6.QtWebEngineWidgets import QWebEngineView
 from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QDialog, QDialogButtonBox,
-                             QFileDialog, QHBoxLayout, QLineEdit,
+                             QFileDialog, QHBoxLayout, QInputDialog, QLineEdit,
                              QMainWindow, QMessageBox, QPushButton, QSplitter,
                              QTreeWidget, QTreeWidgetItem, QVBoxLayout,
                              QWidget)
@@ -230,10 +231,77 @@ def subfolders(path):
     return [p for p in found if not is_maildir_part(p)]
 
 
+def maildir_parts(path):
+    """['A', 'B'] for a Maildir++ folder named .A.B, otherwise an empty list."""
+    if path.name.startswith(".") and (path / "cur").is_dir():
+        return [p for p in path.name.split(".") if p]
+    return []
+
+
+def check_name(name, dotted):
+    if not name or "/" in name or "\0" in name or name in ("cur", "new", "tmp"):
+        raise ValueError("That name is empty or not allowed.")
+    if name.startswith(".") or (dotted and "." in name):
+        raise ValueError("Folder names cannot use dots here (Maildir++ uses them for levels).")
+
+
+def create_folder(parent, name, level=None):
+    """Create a folder. level is (directory, parts) for a Maildir++ parent."""
+    if level is None and ((parent / "cur").is_dir()
+                          or any(maildir_parts(p) for p in subfolders(parent))):
+        level = (parent, [])
+    check_name(name, level is not None)
+    if level is None:
+        target = parent / name
+        target.mkdir()
+        return target
+    directory, parts = Path(level[0]), list(level[1])
+    wanted = parts + [name]
+    if any(maildir_parts(p)[:len(wanted)] == wanted for p in subfolders(directory)):
+        raise FileExistsError(f"{name} already exists")
+    target = directory / ("." + ".".join(wanted))
+    target.mkdir()
+    for part in ("cur", "new", "tmp"):
+        (target / part).mkdir()
+    return target
+
+
+def rename_folder(path, name, level=None):
+    """Rename without merging or overwriting. Returns [(new, old), ...] for undo.
+
+    For Maildir++ every subfolder (.A.B under .A) is renamed with its parent."""
+    check_name(name, level is not None)
+    if level is None:
+        pairs = [(path.parent / name, path)]
+    else:
+        directory, parts = Path(level[0]), list(level[1])
+        wanted = parts[:-1] + [name]
+        found = {p: maildir_parts(p) for p in subfolders(directory)}
+        if wanted != parts and any(f[:len(wanted)] == wanted for f in found.values()):
+            raise FileExistsError(f"{name} already exists")
+        pairs = [(directory / ("." + ".".join(wanted + f[len(parts):])), old)
+                 for old, f in found.items() if f[:len(parts)] == parts]
+    pairs = [(new, old) for new, old in pairs if new != old]
+    for new, _ in pairs:
+        if new.exists():
+            raise FileExistsError(f"{new} already exists")
+    done = []
+    try:
+        for new, old in pairs:
+            os.rename(old, new)
+            done.append((new, old))
+    except OSError:
+        for new, old in reversed(done):  # all or nothing
+            os.rename(new, old)
+        raise
+    return done
+
+
 class FolderTree(QTreeWidget):
     """Folders under root. Maildir++ names such as .A.B are shown nested (A > B)."""
     PATH = Qt.ItemDataRole.UserRole
     LOADED = Qt.ItemDataRole.UserRole + 1
+    LEVEL = Qt.ItemDataRole.UserRole + 2  # (directory, parts) of a Maildir++ folder
 
     def __init__(self, root):
         super().__init__()
@@ -243,11 +311,52 @@ class FolderTree(QTreeWidget):
         self.reload()
 
     def reload(self):
+        """Read the folders again, keeping what was open and selected."""
+        def walk(item, key):
+            yield key, item
+            for i in range(item.childCount()):
+                yield from walk(item.child(i), key + (item.child(i).text(0),))
+
+        opened, current = set(), None
+        if self.topLevelItemCount():
+            for key, item in walk(self.topLevelItem(0), ()):
+                if item.isExpanded():
+                    opened.add(key)
+                if item is self.currentItem():
+                    current = key
+        self.blockSignals(True)
         self.clear()
         top = self.make_item(self.root.name or str(self.root), self.root)
         self.addTopLevelItem(top)
         self.populate(top)
         top.setExpanded(True)
+        pending = [(top, ())]
+        while pending:
+            item, key = pending.pop()
+            if key in opened:
+                self.populate(item)
+                item.setExpanded(True)
+            if key == current:
+                self.setCurrentItem(item)
+            pending += [(item.child(i), key + (item.child(i).text(0),))
+                        for i in range(item.childCount())]
+        self.blockSignals(False)
+
+    def select_path(self, path):
+        """Open the tree down to a folder and select it."""
+        pending = [self.topLevelItem(0)]
+        while pending:
+            item = pending.pop()
+            real = item.data(0, self.PATH)
+            if real and Path(real) == path:
+                self.setCurrentItem(item)
+                self.scrollToItem(item)
+                return
+            level = item.data(0, self.LEVEL)
+            nested = level and maildir_parts(path)[:len(level[1])] == list(level[1])
+            if real and path.is_relative_to(real) or nested:
+                self.populate(item)
+            pending += [item.child(i) for i in range(item.childCount())]
 
     def make_item(self, label, path):
         item = QTreeWidgetItem([label])
@@ -265,20 +374,22 @@ class FolderTree(QTreeWidget):
         nodes = {(): item}
         entries = []
         for child in subfolders(path):
-            if child.name.startswith(".") and (child / "cur").is_dir():
-                parts = tuple(p for p in child.name.split(".") if p)
-                if parts:
-                    entries.append((tuple(map(folder_name, parts)), child))
-                    continue
-            entries.append(((child.name,), child))
-        for parts, child in sorted(entries, key=lambda e: [p.casefold() for p in e[0]]):
+            parts = maildir_parts(child)
+            if parts:
+                entries.append((tuple(parts), child, True))
+            else:
+                entries.append(((child.name,), child, False))
+        for parts, child, dotted in sorted(entries, key=lambda e: [p.casefold() for p in e[0]]):
             for depth in range(1, len(parts) + 1):
-                key = parts[:depth]
+                key = (dotted, *parts[:depth])
+                above = (dotted, *parts[:depth - 1]) if depth > 1 else ()
                 if key not in nodes:
-                    real = child if depth == len(parts) else None
-                    nodes[key] = self.make_item(parts[depth - 1], real)
-                    nodes[key[:-1]].addChild(nodes[key])
-            node = nodes[parts]
+                    label = folder_name(parts[depth - 1]) if dotted else parts[depth - 1]
+                    nodes[key] = self.make_item(label, child if depth == len(parts) else None)
+                    if dotted:
+                        nodes[key].setData(0, self.LEVEL, [path, list(parts[:depth])])
+                    nodes[above].addChild(nodes[key])
+            node = nodes[(dotted, *parts)]
             if not node.data(0, self.PATH):  # was only a level in a longer name
                 node.setData(0, self.PATH, str(child))
 
@@ -303,6 +414,15 @@ class Viewer(QMainWindow):
         self.folders = FolderTree(self.root)
         self.folders.currentItemChanged.connect(lambda *_: self.open_current_folder())
         QShortcut(QKeySequence("F5"), self, self.folders.reload)
+        if edit:
+            for label, keys, function in (("New folder...", "Ctrl+N", self.new_folder),
+                                          ("Rename folder...", "F2", self.rename_current)):
+                action = QAction(label, self.folders)
+                action.setShortcut(QKeySequence(keys))
+                action.setShortcutContext(Qt.ShortcutContext.WidgetShortcut)
+                action.triggered.connect(lambda _, f=function: f())
+                self.folders.addAction(action)
+            self.folders.setContextMenuPolicy(Qt.ContextMenuPolicy.ActionsContextMenu)
 
         self.filter = QLineEdit(placeholderText="Type to filter, press Enter to search with notmuch")
         self.filter.textChanged.connect(self.apply_filter)
@@ -359,6 +479,48 @@ class Viewer(QMainWindow):
         path = self.folders.current_path()
         if path:
             self.load_folder(path)
+
+    def new_folder(self):
+        item = self.folders.currentItem()
+        if not item:
+            return
+        name, ok = QInputDialog.getText(self, "New folder", f"Name (inside {item.text(0)}):")
+        if not ok:
+            return
+        path = item.data(0, FolderTree.PATH)
+        level = item.data(0, FolderTree.LEVEL)
+        try:
+            target = create_folder(Path(path) if path else None, name.strip(), level)
+        except (OSError, ValueError) as err:
+            QMessageBox.warning(self, "Not created", str(err))
+            return
+        self.folders.reload()
+        self.folders.select_path(target)
+
+    def rename_current(self):
+        item = self.folders.currentItem()
+        if not item or item is self.folders.topLevelItem(0):
+            return
+        name, ok = QInputDialog.getText(self, "Rename folder", "New name:",
+                                        text=item.text(0))
+        if not ok or name.strip() == item.text(0):
+            return
+        path = item.data(0, FolderTree.PATH)
+        try:
+            done = rename_folder(Path(path) if path else None, name.strip(),
+                                 item.data(0, FolderTree.LEVEL))
+        except (OSError, ValueError) as err:
+            QMessageBox.warning(self, "Not renamed", str(err))
+            return
+        if not done:
+            return
+        self.undo_stack.append(done)
+        self.messages.clear()  # the listed paths are out of date
+        self.folders.reload()
+        renamed = {old: new for new, old in done}
+        if path:
+            self.folders.select_path(renamed.get(Path(path), Path(path)))
+        self.statusBar().showMessage(f"Renamed to {name.strip()}. Ctrl+Z undoes.")
 
     def load_folder(self, folder):
         self.filter.clear()
@@ -504,6 +666,7 @@ class Viewer(QMainWindow):
                 restored += 1
             except OSError as err:
                 problems.append(str(err))
+        self.folders.reload()
         self.load_folder(self.folders.current_path() or self.root)
         self.statusBar().showMessage(f"{restored} restored")
         if problems:
