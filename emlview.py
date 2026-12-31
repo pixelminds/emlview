@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
+#
 # SPDX-License-Identifier: GPL-3.0-or-later
-# This software is free open source, with the licensing limitations of its components.
-# Concept by Lluc Sumoy (pxmind@gmail.com). Written with AI assistance. 
+# Concept by Lluc Sumoy. Written with AI assistance.
+#
+# This program is free software: you can redistribute it and/or modify it
+# under the terms of the GNU General Public License, version 3 or later
+# (see LICENSE.md). It comes with NO WARRANTY.
 
 """emlview: a viewer for folders of .eml files (and Maildir cur/new).
 Typing filters the list; Enter searches the whole notmuch #!/usr/bin/env python3
